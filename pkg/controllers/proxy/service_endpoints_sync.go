@@ -43,14 +43,18 @@ func (nsc *NetworkServicesController) syncIpvsServices(serviceInfoMap serviceInf
 	// cluster IP, nodeport and external IP services
 	activeServiceEndpointMap := make(map[string][]string)
 
+	// Only DSR external IP services use the endpoints that are neither ready nor serving, every other kind of service
+	// is set up with the active ones
+	activeEndpointsInfoMap := activeEndpointsMap(endpointsInfoMap)
+
 	klog.V(1).Info("Syncing ClusterIP Services")
-	if err := nsc.setupClusterIPServices(serviceInfoMap, endpointsInfoMap, activeServiceEndpointMap); err != nil {
+	if err := nsc.setupClusterIPServices(serviceInfoMap, activeEndpointsInfoMap, activeServiceEndpointMap); err != nil {
 		klog.Errorf("Error setting up IPVS services for service cluster IP's: %s", err.Error())
 		syncErrors = errors.Join(syncErrors, fmt.Errorf("cluster IP services: %w", err))
 	}
 
 	klog.V(1).Info("Syncing NodePort Services")
-	if err := nsc.setupNodePortServices(serviceInfoMap, endpointsInfoMap, activeServiceEndpointMap); err != nil {
+	if err := nsc.setupNodePortServices(serviceInfoMap, activeEndpointsInfoMap, activeServiceEndpointMap); err != nil {
 		klog.Errorf("Error setting up IPVS services for service nodeport's: %s", err.Error())
 		syncErrors = errors.Join(syncErrors, fmt.Errorf("nodeport services: %w", err))
 	}
@@ -63,7 +67,7 @@ func (nsc *NetworkServicesController) syncIpvsServices(serviceInfoMap serviceInf
 	}
 
 	klog.V(1).Info("Setting up NodePort Health Checks for LB services")
-	if err := nsc.nphc.UpdateServicesInfo(serviceInfoMap, endpointsInfoMap); err != nil {
+	if err := nsc.nphc.UpdateServicesInfo(serviceInfoMap, activeEndpointsInfoMap); err != nil {
 		klog.Errorf("Error setting up NodePort Health Checks for LB Services: %v", err)
 		syncErrors = errors.Join(syncErrors, fmt.Errorf("nodeport health checks: %w", err))
 	}
@@ -378,13 +382,28 @@ func (nsc *NetworkServicesController) setupNodePortServices(serviceInfoMap servi
 	return svcErrs
 }
 
+// setupExternalIPServices sets up the external IP and LoadBalancer IP services. endpointsInfoMap holds every endpoint,
+// including the ones that are neither ready nor serving: DSR services keep those as weight 0 destinations, every other
+// service only uses the active ones.
+//
+// Per-Service failures are joined and reported after the walk, so one broken Service can't keep the rest from
+// programming (a Service that is never set up is deleted by cleanupStaleIPVSConfig).
 func (nsc *NetworkServicesController) setupExternalIPServices(serviceInfoMap serviceInfoMap,
 	endpointsInfoMap endpointSliceInfoMap, activeServiceEndpointMap map[string][]string) error {
+	var svcErrs error
 	for k, svc := range serviceInfoMap {
-		endpoints := endpointsInfoMap[k]
-		// First we check to see if this is a local service and that it has any active endpoints, if it doesn't there
+		isDSR := svc.directServerReturn && svc.directServerReturnMethod == tunnelInterfaceType
+		allEndpoints := endpointsInfoMap[k]
+		endpoints := activeEndpoints(allEndpoints)
+		// A DSR service keeps its local endpoints that are neither ready nor serving as weight 0 destinations, so they
+		// count here too: otherwise the service would be deleted while they still have connections
+		localCheckEndpoints := endpoints
+		if isDSR {
+			localCheckEndpoints = allEndpoints
+		}
+		// First we check to see if this is a local service and that it has any local endpoints, if it doesn't there
 		// isn't any use doing any of the below work, let's save some compute cycles and break fast
-		if *svc.extTrafficPolicy == v1.ServiceExternalTrafficPolicyLocal && !hasActiveEndpoints(endpoints) {
+		if *svc.extTrafficPolicy == v1.ServiceExternalTrafficPolicyLocal && !hasActiveEndpoints(localCheckEndpoints) {
 			klog.V(1).Infof("Skipping setting up IPVS service for external IP and LoadBalancer IP "+
 				"for the service %s/%s as it does not have active endpoints\n", svc.namespace, svc.name)
 			continue
@@ -399,12 +418,13 @@ func (nsc *NetworkServicesController) setupExternalIPServices(serviceInfoMap ser
 
 		for _, addrs := range extIPs {
 			for _, externalIP := range addrs {
-				if svc.directServerReturn && svc.directServerReturnMethod == tunnelInterfaceType {
+				if isDSR {
 					// for a DSR service, do the work necessary to set up the IPVS service for DSR, then use the FW mark
 					// that was generated to add this external IP to the activeServiceEndpointMap
-					err := nsc.setupExternalIPForDSRService(svc, externalIP, endpoints, activeServiceEndpointMap)
+					err := nsc.setupExternalIPForDSRService(svc, externalIP, allEndpoints, activeServiceEndpointMap)
 					if err != nil {
-						return fmt.Errorf("failed to setup DSR endpoint %s: %w", externalIP, err)
+						svcErrs = errors.Join(svcErrs, fmt.Errorf("service %s/%s: failed to setup DSR endpoint %s: %w",
+							svc.namespace, svc.name, externalIP, err))
 					}
 					continue
 				}
@@ -413,14 +433,15 @@ func (nsc *NetworkServicesController) setupExternalIPServices(serviceInfoMap ser
 				// and port to add this external IP to the activeServiceEndpointMap
 				err := nsc.setupExternalIPForService(svc, externalIP, endpoints, activeServiceEndpointMap)
 				if err != nil {
-					return fmt.Errorf("failed to setup service endpoint %s: %w", externalIP, err)
+					svcErrs = errors.Join(svcErrs, fmt.Errorf("service %s/%s: failed to setup service endpoint %s: %w",
+						svc.namespace, svc.name, externalIP, err))
 				}
 			}
 		}
 	}
 	nsc.setupSloppyTCP(serviceInfoMap)
 
-	return nil
+	return svcErrs
 }
 
 func (nsc *NetworkServicesController) setupSloppyTCP(serviceInfoMap serviceInfoMap) {
@@ -521,7 +542,34 @@ func (nsc *NetworkServicesController) setupExternalIPForService(svc *serviceInfo
 // based on FWMARK to enable direct server return functionality. DSR requires a director without a VIP
 // http://www.austintek.com/LVS/LVS-HOWTO/HOWTO/LVS-HOWTO.routing_to_VIP-less_director.html to avoid martian packets
 func (nsc *NetworkServicesController) setupExternalIPForDSRService(svcIn *serviceInfo, externalIP net.IP,
-	endpoints []endpointSliceInfo, svcEndpointMap map[string][]string) error {
+	endpoints []endpointSliceInfo, svcEndpointMap map[string][]string) (err error) {
+	fwMark, err := nsc.generateUniqueFWMark(externalIP.String(), svcIn.protocol, strconv.Itoa(svcIn.port))
+	if err != nil {
+		return errors.New("failed to generate FW mark")
+	}
+	externalIPServiceID := strconv.FormatUint(uint64(fwMark), 10)
+
+	// A service that is missing from svcEndpointMap is deleted by cleanupStaleIPVSConfig, together with its mangle
+	// rules, and every flow through this director loses its connection entry; a destination that is missing is
+	// deleted too. So when the setup fails, keep the service and every endpoint that is still in the EndpointSlice
+	// (whatever its destination is now) and let the next sync retry.
+	defer func() {
+		if err == nil {
+			return
+		}
+		ids := svcEndpointMap[externalIPServiceID]
+		if ids == nil {
+			ids = make([]string, 0, len(endpoints))
+		}
+		for _, endpoint := range endpoints {
+			if endpointID := generateEndpointID(endpoint.ip, strconv.Itoa(endpoint.port)); !slices.Contains(ids,
+				endpointID) {
+				ids = append(ids, endpointID)
+			}
+		}
+		svcEndpointMap[externalIPServiceID] = ids
+	}()
+
 	// Look across all endpoints of the service and see if any of the pods behind this service have hostNetwork: true
 	// set. In this case, we cannot perform DSR, so give a warning and short-circuit.
 	svc, err := nsc.getServiceForServiceInfo(svcIn)
@@ -568,11 +616,6 @@ func (nsc *NetworkServicesController) setupExternalIPForDSRService(svcIn *servic
 		return fmt.Errorf("failed get list of IPVS services due to: %w", err)
 	}
 
-	fwMark, err := nsc.generateUniqueFWMark(externalIP.String(), svcIn.protocol, strconv.Itoa(svcIn.port))
-	if err != nil {
-		return errors.New("failed to generate FW mark")
-	}
-
 	sInPort, err := safecast.Convert[uint16](svcIn.port)
 	if err != nil {
 		return fmt.Errorf("failed to convert serviceIn port to uint16: %w", err)
@@ -585,12 +628,16 @@ func (nsc *NetworkServicesController) setupExternalIPForDSRService(svcIn *servic
 			fwMark, externalIP, err.Error())
 	}
 
-	externalIPServiceID := strconv.FormatUint(uint64(fwMark), 10)
+	// The service is active from here on, even when it has no destinations, as regular services are in
+	// addIPVSService
+	if _, ok := svcEndpointMap[externalIPServiceID]; !ok {
+		svcEndpointMap[externalIPServiceID] = make([]string, 0)
+	}
 
 	// ensure there is iptables mangle table rule to FWMARK the packet
 	err = nsc.setupMangleTableRule(externalIP.String(), svcIn.protocol, strconv.Itoa(svcIn.port), externalIPServiceID)
 	if err != nil {
-		return errors.New("failed to setup mangle table rule to forward the traffic to external IP")
+		return fmt.Errorf("failed to setup mangle table rule to forward the traffic to external IP: %w", err)
 	}
 
 	// ensure VIP less director. we dont assign VIP to any interface
@@ -606,8 +653,85 @@ func (nsc *NetworkServicesController) setupExternalIPForDSRService(svcIn *servic
 			"route table due to %v", externalIP, err)
 	}
 
+	syscallINET := uint16(syscall.AF_INET)
+	if family == v1.IPv6Protocol {
+		syscallINET = syscall.AF_INET6
+	}
+
 	// add pod endpoints to the IPVS service (this is pretty much a repetition of addEndpointsToIPVSService, however,
-	// we duplicate the logic here, because DSR requires a bit of extra stuff)
+	// we duplicate the logic here, because DSR requires a bit of extra stuff). A failing endpoint doesn't stop the
+	// others: its failure is joined and returned after the walk, and the deferred function above keeps its
+	// destination.
+	eligible := eligibleDSREndpoints(endpoints, svcIn, family, externalIP)
+	hasReady := slices.ContainsFunc(eligible, isReadyForNewConnections)
+	var endpointErrs error
+	for _, endpoint := range eligible {
+		ePort, err := safecast.Convert[uint16](endpoint.port)
+		if err != nil {
+			endpointErrs = errors.Join(endpointErrs, fmt.Errorf("failed to convert endpoint port to uint16: %w", err))
+			continue
+		}
+
+		// create the basic IPVS destination record
+		dst := ipvs.Destination{
+			Address:         net.ParseIP(endpoint.ip),
+			AddressFamily:   syscallINET,
+			ConnectionFlags: ipvs.ConnectionFlagTunnel,
+			Port:            ePort,
+			Weight:          dsrDestinationWeight(endpoint, hasReady),
+		}
+
+		// It's only for local endpoints that we can enter the container's namespace and add DSR receivers inside it.
+		// If we aren't local, then we should skip this step so that we don't accidentally throw an error.
+		//
+		// Endpoints at weight 0 get no new connections, so they don't need it either: a pod that was ready got the
+		// external IP then (it stays in the pod's network namespace), and a terminating pod's container may already be
+		// gone. A pod gets it when it turns ready, before its weight goes up.
+		if endpoint.isLocal && dst.Weight > 0 {
+			// add the external IP to a virtual interface inside the pod so that the pod can receive it
+			err = nsc.addDSRIPInsidePodNetNamespace(svcIn.namespace, externalIP.String(), endpoint.ip)
+			switch {
+			case errors.Is(err, errNoServicePodForEndpoint):
+				// the endpoint doesn't belong to a pod of the service, skip it rather than failing the sync for every
+				// other external IP service
+				klog.Errorf("skipping DSR endpoint %s for service %s/%s: %v", endpoint.ip, svcIn.namespace,
+					svcIn.name, err)
+				continue
+			case errors.Is(err, errEndpointPodUnavailable):
+				// the pod can't be entered from this node, for example because its container was killed and the pod
+				// object isn't deleted yet: keep it as a destination, but send it no new connections
+				klog.Warningf("DSR endpoint %s for service %s/%s can't receive new connections, setting its "+
+					"weight to 0: %v", endpoint.ip, svcIn.namespace, svcIn.name, err)
+				dst.Weight = 0
+			case err != nil:
+				// leave the destination as it is (the deferred function above keeps it) and retry on the next sync
+				endpointErrs = errors.Join(endpointErrs, fmt.Errorf("unable to setup DSR receiver inside pod "+
+					"for endpoint %s: %w", endpoint.ip, err))
+				continue
+			}
+		}
+
+		// add the destination for the IPVS service for this external IP (or update its weight)
+		if err = nsc.ln.ipvsAddServer(ipvsExternalIPSvc, &dst); err != nil {
+			endpointErrs = errors.Join(endpointErrs, fmt.Errorf("unable to add destination %s to externalIP "+
+				"service %s: %w", endpoint.ip, externalIP, err))
+			continue
+		}
+
+		svcEndpointMap[externalIPServiceID] = append(svcEndpointMap[externalIPServiceID],
+			generateEndpointID(endpoint.ip, strconv.Itoa(endpoint.port)))
+	}
+
+	return endpointErrs
+}
+
+// eligibleDSREndpoints returns the endpoints of a DSR service that this director adds as destinations, in the order
+// the scheduler needs. An endpoint that appears in more than one EndpointSlice is listed once, with the conditions
+// that let it take the most traffic.
+func eligibleDSREndpoints(endpoints []endpointSliceInfo, svcIn *serviceInfo, family v1.IPFamily,
+	externalIP net.IP) []endpointSliceInfo {
+	eligible := make([]endpointSliceInfo, 0, len(endpoints))
+	seen := make(map[string]int, len(endpoints))
 	for _, endpoint := range orderEndpointsForScheduler(endpoints, svcIn.scheduler) {
 		// Conditions on which to add an endpoint on this node:
 		// 1) Service is not a local service
@@ -616,69 +740,52 @@ func (nsc *NetworkServicesController) setupExternalIPForDSRService(svcIn *servic
 		if *svcIn.extTrafficPolicy == v1.ServiceExternalTrafficPolicyLocal && !endpoint.isLocal {
 			continue
 		}
-		var syscallINET uint16
-		eIP := net.ParseIP(endpoint.ip)
-
-		//nolint:exhaustive // we don't need exhaustive searching for IP Families
-		switch family {
-		case v1.IPv4Protocol:
-			if eIP.To4() == nil {
-				klog.V(3).Infof("not adding endpoint %s to service %s with VIP %s because families don't "+
-					"match", endpoint.ip, svcIn.name, externalIP)
-				continue
+		if (family == v1.IPv4Protocol) != (net.ParseIP(endpoint.ip).To4() != nil) {
+			klog.V(3).Infof("not adding endpoint %s to service %s with VIP %s because families don't "+
+				"match", endpoint.ip, svcIn.name, externalIP)
+			continue
+		}
+		endpointID := generateEndpointID(endpoint.ip, strconv.Itoa(endpoint.port))
+		if idx, ok := seen[endpointID]; ok {
+			if dsrEndpointRank(endpoint) > dsrEndpointRank(eligible[idx]) {
+				eligible[idx] = endpoint
 			}
-			syscallINET = syscall.AF_INET
-		case v1.IPv6Protocol:
-			if eIP.To4() != nil {
-				klog.V(3).Infof("not adding endpoint %s to service %s with VIP %s because families don't "+
-					"match", endpoint.ip, svcIn.name, externalIP)
-				continue
-			}
-			syscallINET = syscall.AF_INET6
+			continue
 		}
-
-		ePort, err := safecast.Convert[uint16](endpoint.port)
-		if err != nil {
-			return fmt.Errorf("failed to convert endpoint port to uint16: %w", err)
-		}
-
-		// create the basic IPVS destination record
-		dst := ipvs.Destination{
-			Address:         eIP,
-			AddressFamily:   syscallINET,
-			ConnectionFlags: ipvs.ConnectionFlagTunnel,
-			Port:            ePort,
-			Weight:          1,
-		}
-
-		// It's only for local endpoints that we can enter the container's namespace and add DSR receivers inside it.
-		// If we aren't local, then we should skip this step so that we don't accidentally throw an error.
-		if endpoint.isLocal {
-			// add the external IP to a virtual interface inside the pod so that the pod can receive it
-			err = nsc.addDSRIPInsidePodNetNamespace(svcIn.namespace, externalIP.String(), endpoint.ip)
-			if errors.Is(err, errNoServicePodForEndpoint) || errors.Is(err, errEndpointPodUnavailable) {
-				// the endpoint can't receive DSR traffic, skip it rather than failing the sync for every other
-				// external IP service
-				klog.Errorf("skipping DSR endpoint %s for service %s/%s: %v", endpoint.ip, svcIn.namespace,
-					svcIn.name, err)
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("unable to setup DSR receiver inside pod: %w", err)
-			}
-		}
-
-		// add the destination for the IPVS service for this external IP
-		if err = nsc.ln.ipvsAddServer(ipvsExternalIPSvc, &dst); err != nil {
-			return fmt.Errorf("unable to add destination %s to externalIP service %s: %v",
-				endpoint.ip, externalIP, err)
-		}
-
-		svcEndpointMap[externalIPServiceID] = append(svcEndpointMap[externalIPServiceID],
-			generateEndpointID(endpoint.ip, strconv.Itoa(endpoint.port)))
+		seen[endpointID] = len(eligible)
+		eligible = append(eligible, endpoint)
 	}
+	return eligible
+}
 
-	return nil
+// isReadyForNewConnections reports whether an endpoint is ready and not terminating. The terminating check matters
+// for services with publishNotReadyAddresses, whose terminating endpoints are also marked ready.
+func isReadyForNewConnections(endpoint endpointSliceInfo) bool {
+	return endpoint.isReady && !endpoint.isTerminating
+}
+
+// dsrEndpointRank orders the conditions of an endpoint by how much traffic they let it take
+func dsrEndpointRank(endpoint endpointSliceInfo) int {
+	switch {
+	case isReadyForNewConnections(endpoint):
+		return 2
+	case endpoint.isServing:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// dsrDestinationWeight returns the IPVS weight of a DSR endpoint. Ready endpoints get new connections. Endpoints that
+// aren't ready (failing their readiness probe, or terminating) get weight 0: IPVS sends them no new connections but
+// keeps forwarding the connections they have, until the endpoint leaves the EndpointSlice, which happens when its pod
+// is deleted or has stopped (terminal phase). When no endpoint is ready, the serving ones (terminating, but still
+// passing their readiness probe) get new connections, as kube-proxy does.
+func dsrDestinationWeight(endpoint endpointSliceInfo, hasReady bool) int {
+	if isReadyForNewConnections(endpoint) || (!hasReady && endpoint.isServing) {
+		return 1
+	}
+	return 0
 }
 
 func (nsc *NetworkServicesController) setupForDSR(serviceInfoMap serviceInfoMap) error {

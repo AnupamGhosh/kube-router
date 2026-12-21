@@ -17,6 +17,8 @@ import (
 	"github.com/cloudnativelabs/kube-router/v2/pkg/utils"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -319,6 +321,12 @@ func (nsc *NetworkServicesController) addDSRIPInsidePodNetNamespace(namespace, e
 		// We expect CRI compliant runtimes here
 		// ugly workaround, refactoring of pkg/Proxy is required
 		pid, err = nsc.ln.getContainerPidWithCRI(nsc.dsr.runtimeEndpoint, containerID)
+		if status.Code(err) == codes.NotFound {
+			// The container was killed (for example at the end of its pod's termination grace period) but the pod
+			// object still lists it
+			return fmt.Errorf("%w: container %s of endpoint %s: %w", errEndpointPodUnavailable, containerID,
+				endpointIP, err)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to prepare endpoint %s to do DSR due to: %w", endpointIP, err)
 		}

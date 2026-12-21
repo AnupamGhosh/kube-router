@@ -2351,12 +2351,13 @@ func TestBuildEndpointSliceInfo(t *testing.T) {
 			},
 		},
 		{
-			name: "non-ready endpoints are skipped",
+			// DSR services keep them as weight 0 destinations; activeEndpoints filters them out for the others
+			name: "non-ready endpoints are kept",
 			epSlices: []*discoveryv1.EndpointSlice{
 				newTestEndpointSlice("a", "svc", true, http, "10.1.0.1"),
 				newTestEndpointSlice("b", "svc", false, http, "10.1.0.2"),
 			},
-			want: map[string][]string{"default/svc/http": {"10.1.0.1"}},
+			want: map[string][]string{"default/svc/http": {"10.1.0.1", "10.1.0.2"}},
 		},
 		{
 			name: "port without a name is treated as an unnamed port",

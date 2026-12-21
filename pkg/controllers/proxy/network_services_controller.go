@@ -245,8 +245,37 @@ type endpointSliceInfo struct {
 	isTerminating bool
 }
 
-// map of all endpoints, with unique service id(namespace name, service name, port) as key
+// isActive reports whether the endpoint should receive traffic: it is ready, or it is terminating but still serving.
+func (ep endpointSliceInfo) isActive() bool {
+	return ep.isReady || ep.isServing
+}
+
+// map of all endpoints, with unique service id(namespace name, service name, port) as key. It holds every endpoint of
+// an EndpointSlice, including the ones that are neither ready nor serving; use activeEndpoints or
+// activeEndpointsMap to get only the ones that should receive traffic.
 type endpointSliceInfoMap map[string][]endpointSliceInfo
+
+// activeEndpoints returns the endpoints that are ready or serving.
+func activeEndpoints(endpoints []endpointSliceInfo) []endpointSliceInfo {
+	active := make([]endpointSliceInfo, 0, len(endpoints))
+	for _, ep := range endpoints {
+		if ep.isActive() {
+			active = append(active, ep)
+		}
+	}
+	return active
+}
+
+// activeEndpointsMap returns a copy of endpointsMap that holds only the endpoints that are ready or serving.
+func activeEndpointsMap(endpointsMap endpointSliceInfoMap) endpointSliceInfoMap {
+	active := make(endpointSliceInfoMap, len(endpointsMap))
+	for svcID, endpoints := range endpointsMap {
+		if eps := activeEndpoints(endpoints); len(eps) > 0 {
+			active[svcID] = eps
+		}
+	}
+	return active
+}
 
 func checkRPFilter1(ifname string) bool {
 	rpFilterValue, err := utils.GetSysctlSingleTemplate(utils.IPv4ConfRPFilterTemplate, ifname)
@@ -1074,15 +1103,10 @@ func (nsc *NetworkServicesController) buildEndpointSliceInfo() endpointSliceInfo
 		//     protocol: TCP
 		//
 		for _, ep := range es.Endpoints {
-			// We should only look at serving or ready if we want to be compliant with the upstream expectantions of a
-			// network provider
-			if (ep.Conditions.Serving == nil || !*ep.Conditions.Serving) &&
-				(ep.Conditions.Ready == nil || !*ep.Conditions.Ready) {
-				klog.V(2).Infof("Endpoint (with addresses %s) does not have a ready or serving status, skipping...",
-					ep.Addresses)
-				continue
-			}
-
+			// Endpoints that are neither ready nor serving are kept too, with their conditions, so that DSR services
+			// can keep them as weight 0 destinations until they leave the EndpointSlice. Everything else only looks at
+			// the endpoints that are ready or serving (activeEndpoints), to be compliant with the upstream expectations
+			// of a network provider.
 			for _, port := range es.Ports {
 				var endpoints []endpointSliceInfo
 				var ok bool
@@ -1260,14 +1284,15 @@ func (nsc *NetworkServicesController) syncHairpinIptablesRules() error {
 		if nsc.globalHairpin || svcInfo.hairpin {
 			// If this service doesn't have any active & local endpoints on this node, then skip it as only local
 			// endpoints matter for hairpinning
-			if !hasActiveEndpoints(nsc.endpointsMap[svcName]) {
+			endpoints := activeEndpoints(nsc.endpointsMap[svcName])
+			if !hasActiveEndpoints(endpoints) {
 				continue
 			}
 
 			clusterIPs := getAllClusterIPs(svcInfo)
 			externalIPs := getAllExternalIPs(svcInfo, false)
 
-			for _, ep := range nsc.endpointsMap[svcName] {
+			for _, ep := range endpoints {
 				var familyClusterIPs []net.IP
 				var familyExternalIPs []net.IP
 				var familyNodeIPs []net.IP
